@@ -292,6 +292,14 @@ impl Server {
         .route("/blockhash/{height}", get(r::block_hash_from_height_string))
         .route("/blockheight", get(r::blockheight_string))
         .route("/blocktime", get(r::blocktime_string))
+        .route(
+          "/r/address/{address}/inscriptions",
+          get(r::address_inscriptions),
+        )
+        .route(
+          "/r/address/{address}/inscriptions/{page}",
+          get(r::address_inscriptions),
+        )
         .route("/r/block/{query}", get(r::block))
         .route("/r/blockhash", get(r::blockhash))
         .route("/r/blockhash/{height}", get(r::blockhash_at_height))
@@ -4502,6 +4510,153 @@ mod tests {
       StatusCode::OK,
       "\"01000000010000000000000000000000000000000000000000000000000000000000000000ffffffff4d04ffff001d0104455468652054696d65732030332f4a616e2f32303039204368616e63656c6c6f72206f6e206272696e6b206f66207365636f6e64206261696c6f757420666f722062616e6b73ffffffff0100f2052a01000000434104678afdb0fe5548271967f1a67130b7105cd6a828e03909a67962e0ea1f61deb649f6bc3f4cef38c4f35504e51ec112de5c384df7ba0b8d578a4c702b6bf11d5fac00000000\""
     );
+  }
+
+  #[test]
+  fn recursive_address_inscriptions_follow_transfers_and_paginate() {
+    use serde_json::{Value, json};
+
+    let server = TestServer::builder()
+      .chain(Chain::Regtest)
+      .index_addresses()
+      .build();
+    let path = "/r/address/bcrt1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqdku202/inscriptions";
+    let get = |suffix: &str| {
+      let response = server.get(format!("{path}{suffix}"));
+      assert_eq!(response.status(), StatusCode::OK);
+      assert_eq!(response.headers()[header::CONTENT_TYPE], "application/json");
+      assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+      response.json::<Value>().unwrap()
+    };
+
+    let tip = server.mine_blocks(1)[0].block_hash();
+    assert_eq!(
+      get(""),
+      json!({"indexed_height": 1, "indexed_block_hash": tip, "ids": [], "more": false, "page": 0})
+    );
+
+    let mut witness = Witness::new();
+    witness.push(Inscription::append_batch_reveal_script(
+      &vec![inscription("text/plain", "hello"); 101],
+      script::Builder::new(),
+    ));
+    witness.push([]);
+    let txid = server.core.broadcast_tx(TransactionTemplate {
+      inputs: &[(1, 0, 0, witness)],
+      ..default()
+    });
+    let tip = server.mine_blocks(1)[0].block_hash();
+    let ids = (0..101)
+      .map(|index| InscriptionId { txid, index })
+      .collect::<Vec<_>>();
+    assert_eq!(get(""), get("/0"));
+    for (page, items, more) in [
+      (0, &ids[..100], true),
+      (1, &ids[100..], false),
+      (2, &ids[101..], false),
+    ] {
+      assert_eq!(
+        get(&format!("/{page}")),
+        json!({"indexed_height": 2, "indexed_block_hash": tip, "ids": items, "more": more, "page": page})
+      );
+    }
+
+    let transfer = server.core.broadcast_tx(TransactionTemplate {
+      inputs: &[(2, 1, 0, Witness::new())],
+      p2tr: true,
+      ..default()
+    });
+    let tip = server.mine_blocks(1)[0].block_hash();
+    assert_eq!(
+      get(""),
+      json!({"indexed_height": 3, "indexed_block_hash": tip, "ids": [], "more": false, "page": 0})
+    );
+    let recipient = server.core.address(OutPoint::new(transfer, 0));
+    let moved = server.get_json::<Value>(format!("/r/address/{recipient}/inscriptions/1"));
+    assert_eq!(moved["ids"], json!(&ids[100..]));
+  }
+
+  #[test]
+  fn recursive_address_orders_inscriptions_by_output_then_sequence() {
+    let server = TestServer::builder()
+      .chain(Chain::Regtest)
+      .index_addresses()
+      .build();
+    server.mine_blocks(2);
+    let mut ids = Vec::new();
+    for height in [1, 2] {
+      let txid = server.core.broadcast_tx(TransactionTemplate {
+        inputs: &[(
+          height,
+          0,
+          0,
+          inscription("text/plain", "hello").to_witness(),
+        )],
+        ..default()
+      });
+      server.mine_blocks(1);
+      ids.push(InscriptionId { txid, index: 0 });
+    }
+
+    // Put the newer inscription on vout 0, and the older on vout 1.
+    server.core.broadcast_tx(TransactionTemplate {
+      inputs: &[(4, 1, 0, Witness::new()), (3, 1, 0, Witness::new())],
+      outputs: 2,
+      ..default()
+    });
+    server.mine_blocks(1);
+    let path = "/r/address/bcrt1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqdku202/inscriptions";
+    assert_eq!(
+      server.get_json::<serde_json::Value>(path)["ids"],
+      serde_json::json!([ids[1], ids[0]])
+    );
+
+    // In one output, sequence order wins even when the newer ID is on the first sat.
+    server.core.broadcast_tx(TransactionTemplate {
+      inputs: &[(5, 1, 0, Witness::new()), (5, 1, 1, Witness::new())],
+      ..default()
+    });
+    server.mine_blocks(1);
+    assert_eq!(
+      server.get_json::<serde_json::Value>(path)["ids"],
+      serde_json::json!(ids)
+    );
+  }
+
+  #[test]
+  fn recursive_address_inscriptions_require_valid_input_and_indexes() {
+    let path = "/r/address/bcrt1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqdku202/inscriptions";
+    let server = TestServer::builder().chain(Chain::Regtest).build();
+    server.assert_response(
+      path,
+      StatusCode::NOT_FOUND,
+      "this server has no address index",
+    );
+
+    let server = TestServer::builder()
+      .chain(Chain::Regtest)
+      .index_addresses()
+      .ord_flag("--no-index-inscriptions")
+      .build();
+    server.assert_response(
+      path,
+      StatusCode::NOT_FOUND,
+      "this server has no inscriptions index",
+    );
+    for address in ["invalid", "1BvBMSEYstWetqTFn5Au4m4GFg7xJaNVN2"] {
+      assert_eq!(
+        server
+          .get(format!("/r/address/{address}/inscriptions"))
+          .status(),
+        StatusCode::BAD_REQUEST
+      );
+    }
+    for page in ["-1", "invalid", "18446744073709551615"] {
+      assert_eq!(
+        server.get(format!("{path}/{page}")).status(),
+        StatusCode::BAD_REQUEST
+      );
+    }
   }
 
   #[test]

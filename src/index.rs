@@ -215,6 +215,100 @@ pub struct Index {
   unrecoverably_reorged: AtomicBool,
 }
 
+pub(crate) struct AddressSnapshot<'a> {
+  index: &'a Index,
+  rtx: redb::ReadTransaction,
+  script_pubkey: ScriptBuf,
+  utxo_entries: ReadOnlyTable<&'static OutPointValue, &'static UtxoEntry>,
+  pub(crate) height: u32,
+  pub(crate) hash: BlockHash,
+}
+
+impl AddressSnapshot<'_> {
+  fn outpoints(&self) -> Result<redb::MultimapValue<'_, OutPointValue>> {
+    Ok(
+      self
+        .rtx
+        .open_multimap_table(SCRIPT_PUBKEY_TO_OUTPOINT)?
+        .get(self.script_pubkey.as_bytes())?,
+    )
+  }
+
+  fn utxo_entry(
+    &self,
+    outpoint: &OutPointValue,
+  ) -> Result<redb::AccessGuard<'_, &'static UtxoEntry>> {
+    self
+      .utxo_entries
+      .get(outpoint)?
+      .context("address index references missing UTXO")
+  }
+
+  pub(crate) fn inscriptions(
+    &self,
+    mut start: usize,
+    limit: usize,
+  ) -> Result<(Vec<InscriptionId>, bool)> {
+    let entries = self.rtx.open_table(SEQUENCE_NUMBER_TO_INSCRIPTION_ENTRY)?;
+    let mut ids = Vec::new();
+
+    for outpoint in self.outpoints()? {
+      let utxo = self.utxo_entry(&outpoint?.value())?;
+      let utxo = utxo.value().parse(self.index);
+      if utxo.inscriptions().is_empty() {
+        continue;
+      }
+      if ids.len() == limit {
+        return Ok((ids, true));
+      }
+
+      if start > 0 {
+        let count = utxo
+          .iter_inscriptions()
+          .take(start.saturating_add(1))
+          .count();
+        if start >= count {
+          start -= count;
+          continue;
+        }
+      }
+
+      let mut sequences = utxo
+        .iter_inscriptions()
+        .map(|(seq, _)| seq)
+        .collect::<Vec<_>>();
+      // Sequence numbers in a UTXO need not be sorted. Partition at the page
+      // boundaries so that only the numbers we will return need to be sorted.
+      if start > 0 {
+        sequences.select_nth_unstable(start);
+      }
+      let remaining = &mut sequences[start..];
+      let available = limit - ids.len();
+      let more = remaining.len() > available;
+      let page = if more {
+        remaining.select_nth_unstable(available);
+        &mut remaining[..available]
+      } else {
+        remaining
+      };
+      page.sort_unstable();
+
+      for &sequence_number in page.iter() {
+        let entry = entries
+          .get(sequence_number)?
+          .context("inscription entry missing")?;
+        ids.push(InscriptionEntry::load(entry.value()).id);
+      }
+      if more {
+        return Ok((ids, true));
+      }
+      start = 0;
+    }
+
+    Ok((ids, false))
+  }
+}
+
 impl Index {
   pub fn open(settings: &Settings) -> Result<Self> {
     Index::open_with_event_sender(settings, None)
@@ -475,7 +569,6 @@ impl Index {
     })
   }
 
-  #[cfg(test)]
   pub(crate) fn chain(&self) -> Chain {
     self.settings.chain()
   }
@@ -2489,6 +2582,23 @@ impl Index {
       })
       .collect::<Result<_>>()
       .map(Some)
+  }
+
+  pub(crate) fn address_snapshot(&self, address: &Address) -> Result<Option<AddressSnapshot<'_>>> {
+    let rtx = self.database.begin_read()?;
+    let height_to_block_header = rtx.open_table(HEIGHT_TO_BLOCK_HEADER)?;
+    let Some((height, header)) = height_to_block_header.last()? else {
+      return Ok(None);
+    };
+
+    Ok(Some(AddressSnapshot {
+      index: self,
+      height: height.value(),
+      hash: Header::load(*header.value()).block_hash(),
+      script_pubkey: address.script_pubkey(),
+      utxo_entries: rtx.open_table(OUTPOINT_TO_UTXO_ENTRY)?,
+      rtx,
+    }))
   }
 
   pub fn get_address_info(&self, address: &Address) -> Result<Vec<OutPoint>> {

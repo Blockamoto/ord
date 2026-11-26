@@ -55,6 +55,55 @@ curl -s \
 <details>
   <summary>
     <code>GET</code>
+    <code><b>/r/address/&lt;ADDRESS&gt;/inscriptions</b></code> or
+    <code><b>/r/address/&lt;ADDRESS&gt;/inscriptions/&lt;PAGE&gt;</b></code>
+  </summary>
+
+### Description
+
+Get the inscription IDs on confirmed unspent outputs at `<ADDRESS>`, including
+reinscriptions on the same sat. Requires inscription indexing and an index built
+with `--index-addresses`. A page contains up to 100 IDs. Omitting the page
+selects page zero. A page beyond the last ID returns an empty array and
+`more: false`.
+
+Outputs are ordered by their consensus-serialized bytes, compared
+lexicographically. Within an output, inscriptions are ordered by ascending
+sequence number. Finding a page can require scanning every output at the
+address.
+
+`indexed_height` and `indexed_block_hash` identify the indexed tip at which
+the server read the results. If the block hashes from two pages differ,
+restart at page zero. A reorganization can change the hash at the same height.
+Successful responses use `Cache-Control: no-store`.
+
+Malformed or wrong-network addresses and invalid or overflowing pages return
+HTTP 400. The server returns HTTP 404 if a required index is unavailable and
+HTTP 503 if there is no indexed block yet.
+
+### Example
+
+```bash
+address=bc1phj8hgzeptthkur9se2jq5vex7vlyhc8ul689svxea0xsn6r43z7sekz6qh
+curl -s "http://0.0.0.0:80/r/address/$address/inscriptions/0"
+```
+
+For example, a mainnet index at height zero returns:
+
+```json
+{
+  "ids": [],
+  "page": 0,
+  "more": false,
+  "indexed_height": 0,
+  "indexed_block_hash": "000000000019d6689c085ae165831e934ff763ae46a2a6c172b3f1b60a8ce26f"
+}
+```
+</details>
+
+<details>
+  <summary>
+    <code>GET</code>
     <code><b>/r/block/&lt;QUERY&gt;</b></code>
   </summary>
 

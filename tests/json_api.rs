@@ -7,6 +7,29 @@ use {
 };
 
 #[test]
+fn recursive_address_without_an_indexed_tip_is_unavailable() {
+  let core = mockcore::spawn();
+  let server = TestServer::spawn_with_server_args(&core, &["--index-addresses"], &["--no-sync"]);
+  let response = server.request("/r/address/1BvBMSEYstWetqTFn5Au4m4GFg7xJaNVN2/inscriptions");
+  assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+  assert_eq!(
+    response.headers()[reqwest::header::CACHE_CONTROL],
+    "no-store"
+  );
+  let server = TestServer::spawn_with_server_args(
+    &core,
+    &["--index-addresses", "--no-index-inscriptions"],
+    &["--no-sync"],
+  );
+  let response = server.request("/r/address/1BvBMSEYstWetqTFn5Au4m4GFg7xJaNVN2/inscriptions");
+  assert_eq!(response.status(), StatusCode::NOT_FOUND);
+  assert_eq!(
+    response.text().unwrap(),
+    "this server has no inscriptions index"
+  );
+}
+
+#[test]
 fn get_sat_without_sat_index() {
   let core = mockcore::spawn();
 

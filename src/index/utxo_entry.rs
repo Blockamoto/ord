@@ -162,26 +162,24 @@ impl<'a> ParsedUtxoEntry<'a> {
   }
 
   pub fn parse_inscriptions(&self) -> Vec<(u32, u64)> {
-    let inscriptions = self.inscriptions.unwrap();
-    let mut byte_offset = 0;
-    let mut parsed_inscriptions = Vec::new();
+    self.iter_inscriptions().collect()
+  }
 
-    while byte_offset < inscriptions.len() {
-      let sequence_number = u32::from_le_bytes(
-        inscriptions[byte_offset..byte_offset + 4]
-          .try_into()
-          .unwrap(),
-      );
-      byte_offset += 4;
+  pub fn iter_inscriptions(&self) -> impl Iterator<Item = (u32, u64)> {
+    let mut bytes = self.inscriptions();
+    std::iter::from_fn(move || {
+      if bytes.is_empty() {
+        return None;
+      }
 
-      let (satpoint_offset, varint_len) = varint::decode(&inscriptions[byte_offset..]).unwrap();
-      let satpoint_offset = u64::try_from(satpoint_offset).unwrap();
-      byte_offset += varint_len;
-
-      parsed_inscriptions.push((sequence_number, satpoint_offset));
-    }
-
-    parsed_inscriptions
+      let (sequence_number, rest) = bytes.split_first_chunk::<4>().unwrap();
+      let (offset, len) = varint::decode(rest).unwrap();
+      bytes = &rest[len..];
+      Some((
+        u32::from_le_bytes(*sequence_number),
+        offset.try_into().unwrap(),
+      ))
+    })
   }
 }
 

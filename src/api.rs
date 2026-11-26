@@ -261,6 +261,15 @@ pub struct AddressInfo {
 }
 
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
+pub struct AddressInscriptions {
+  pub indexed_height: u32,
+  pub indexed_block_hash: BlockHash,
+  pub ids: Vec<InscriptionId>,
+  pub more: bool,
+  pub page: usize,
+}
+
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
 pub struct Offers {
   pub offers: Vec<String>,
 }

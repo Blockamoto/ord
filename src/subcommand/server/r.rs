@@ -1,5 +1,63 @@
 use super::*;
 
+#[derive(Deserialize)]
+pub(super) struct AddressPage {
+  address: Address<NetworkUnchecked>,
+  #[serde(default)]
+  page: usize,
+}
+
+pub(super) async fn address_inscriptions(
+  Extension(index): Extension<Arc<Index>>,
+  Path(AddressPage { address, page }): Path<AddressPage>,
+) -> ServerResult {
+  let address = address
+    .require_network(index.chain().network())
+    .map_err(|err| ServerError::BadRequest(err.to_string()))?;
+  let start = page
+    .checked_mul(PAGE_SIZE)
+    .ok_or_else(|| ServerError::BadRequest("page offset out of range".into()))?;
+
+  if !index.has_address_index() {
+    return Err(ServerError::NotFound(
+      "this server has no address index".into(),
+    ));
+  }
+  if !index.has_inscription_index() {
+    return Err(ServerError::NotFound(
+      "this server has no inscriptions index".into(),
+    ));
+  }
+
+  task::block_in_place(|| {
+    let headers = [(header::CACHE_CONTROL, "no-store")];
+    let Some(snapshot) = index.address_snapshot(&address)? else {
+      return Ok(
+        (
+          StatusCode::SERVICE_UNAVAILABLE,
+          headers,
+          "no block indexed yet",
+        )
+          .into_response(),
+      );
+    };
+    let (ids, more) = snapshot.inscriptions(start, PAGE_SIZE)?;
+    Ok(
+      (
+        headers,
+        Json(api::AddressInscriptions {
+          indexed_height: snapshot.height,
+          indexed_block_hash: snapshot.hash,
+          ids,
+          more,
+          page,
+        }),
+      )
+        .into_response(),
+    )
+  })
+}
+
 pub(super) async fn block(
   Extension(index): Extension<Arc<Index>>,
   Path(DeserializeFromStr(query)): Path<DeserializeFromStr<query::Block>>,
