@@ -55,31 +55,39 @@ curl -s \
 <details>
   <summary>
     <code>GET</code>
-    <code><b>/r/address/&lt;ADDRESS&gt;/inscriptions</b></code> or
-    <code><b>/r/address/&lt;ADDRESS&gt;/inscriptions/&lt;PAGE&gt;</b></code>
+    <code><b>/r/address/&lt;ADDRESS&gt;/inscriptions</b></code>,
+    <code><b>/r/address/&lt;ADDRESS&gt;/utxos</b></code>,
+    <code><b>/r/address/&lt;ADDRESS&gt;/value</b></code>
   </summary>
 
 ### Description
 
-Get the inscription IDs on confirmed unspent outputs at `<ADDRESS>`, including
-reinscriptions on the same sat. Requires inscription indexing and an index built
-with `--index-addresses`. A page contains up to 100 IDs. Omitting the page
-selects page zero. A page beyond the last ID returns an empty array and
-`more: false`.
+Read the confirmed holdings of `<ADDRESS>` at the server's indexed tip.
+These endpoints require an index built with `--index-addresses`.
 
-Outputs are ordered by their consensus-serialized bytes, compared
-lexicographically. Within an output, inscriptions are ordered by ascending
-sequence number. Finding a page can require scanning every output at the
-address.
+| Path under `/r/address/<ADDRESS>` | JSON result |
+| --- | --- |
+| `/inscriptions` or `/inscriptions/<PAGE>` | `ids`, an array of inscription IDs. Each inscription is included, including reinscriptions on the same sat. Requires inscription indexing. |
+| `/utxos` or `/utxos/<PAGE>` | `utxos`, an array of objects with an `outpoint` string (`txid:vout`) and an integer `value` in satoshis. |
+| `/value` | `value`, the total value in satoshis of all unspent outputs at the address. An address with no unspent outputs has value zero. |
 
-`indexed_height` and `indexed_block_hash` identify the indexed tip at which
-the server read the results. If the block hashes from two pages differ,
-restart at page zero. A reorganization can change the hash at the same height.
-Successful responses use `Cache-Control: no-store`.
+The lists are paginated independently. A page contains up to 100 items and
+includes `page` and `more`. Omitting the page selects page zero. A page beyond
+the last item returns an empty array and `more: false`. Outputs are ordered by
+their consensus-serialized bytes, compared lexicographically: the 32-byte
+transaction hash in wire order followed by the four-byte little-endian output
+index. Within an output, inscriptions are ordered by ascending sequence number.
 
-Malformed or wrong-network addresses and invalid or overflowing pages return
-HTTP 400. The server returns HTTP 404 if a required index is unavailable and
-HTTP 503 if there is no indexed block yet.
+Each response includes `indexed_height` and `indexed_block_hash` from the same
+index snapshot as the holdings. When combining responses, compare their block
+hashes and restart if they differ. A reorganization can change the hash at the
+same height. Successful responses use `Cache-Control: no-store`.
+
+The server returns HTTP 400 for a malformed or wrong-network address or an
+invalid or overflowing page, HTTP 404 if a required index is unavailable, and
+HTTP 503 if there is no indexed tip yet. Computing the total value requires
+reading all outputs at the address. A page of inscription IDs can also require
+scanning many outputs with no inscriptions.
 
 ### Example
 

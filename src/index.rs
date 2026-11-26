@@ -244,6 +244,36 @@ impl AddressSnapshot<'_> {
       .context("address index references missing UTXO")
   }
 
+  pub(crate) fn value(&self) -> Result<u64> {
+    self.outpoints()?.try_fold(0, |sum, entry| {
+      let entry = self.utxo_entry(&entry?.value())?;
+      Ok(sum + entry.value().parse(self.index).total_value())
+    })
+  }
+
+  pub(crate) fn utxos(&self, start: usize, limit: usize) -> Result<(Vec<api::AddressUtxo>, bool)> {
+    let outpoints = self.outpoints()?;
+    let remaining = outpoints.len().saturating_sub(start.try_into()?);
+    if remaining == 0 {
+      return Ok((Vec::new(), false));
+    }
+
+    let mut utxos = Vec::new();
+    for entry in outpoints.skip(start).take(limit) {
+      let outpoint = entry?.value();
+      utxos.push(api::AddressUtxo {
+        outpoint: OutPoint::load(outpoint),
+        value: self
+          .utxo_entry(&outpoint)?
+          .value()
+          .parse(self.index)
+          .total_value(),
+      });
+    }
+
+    Ok((utxos, remaining > limit.try_into()?))
+  }
+
   pub(crate) fn inscriptions(
     &self,
     mut start: usize,

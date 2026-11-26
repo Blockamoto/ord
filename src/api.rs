@@ -261,12 +261,34 @@ pub struct AddressInfo {
 }
 
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
+pub struct AddressUtxo {
+  pub outpoint: OutPoint,
+  pub value: u64,
+}
+
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+pub struct AddressUtxos {
+  pub indexed_height: u32,
+  pub indexed_block_hash: BlockHash,
+  pub utxos: Vec<AddressUtxo>,
+  pub more: bool,
+  pub page: usize,
+}
+
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
 pub struct AddressInscriptions {
   pub indexed_height: u32,
   pub indexed_block_hash: BlockHash,
   pub ids: Vec<InscriptionId>,
   pub more: bool,
   pub page: usize,
+}
+
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+pub struct AddressValue {
+  pub indexed_height: u32,
+  pub indexed_block_hash: BlockHash,
+  pub value: u64,
 }
 
 #[derive(Debug, PartialEq, Serialize, Deserialize)]

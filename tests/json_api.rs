@@ -10,12 +10,16 @@ use {
 fn recursive_address_without_an_indexed_tip_is_unavailable() {
   let core = mockcore::spawn();
   let server = TestServer::spawn_with_server_args(&core, &["--index-addresses"], &["--no-sync"]);
-  let response = server.request("/r/address/1BvBMSEYstWetqTFn5Au4m4GFg7xJaNVN2/inscriptions");
-  assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-  assert_eq!(
-    response.headers()[reqwest::header::CACHE_CONTROL],
-    "no-store"
-  );
+  for resource in ["utxos", "value", "inscriptions"] {
+    let response = server.request(format!(
+      "/r/address/1BvBMSEYstWetqTFn5Au4m4GFg7xJaNVN2/{resource}"
+    ));
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+      response.headers()[reqwest::header::CACHE_CONTROL],
+      "no-store"
+    );
+  }
   let server = TestServer::spawn_with_server_args(
     &core,
     &["--index-addresses", "--no-index-inscriptions"],
@@ -26,6 +30,44 @@ fn recursive_address_without_an_indexed_tip_is_unavailable() {
   assert_eq!(
     response.text().unwrap(),
     "this server has no inscriptions index"
+  );
+}
+
+#[test]
+fn recursive_address_distinguishes_different_blocks_at_the_same_height() {
+  let core = mockcore::spawn();
+  let server = TestServer::spawn_with_server_args(&core, &["--index-addresses"], &["--no-sync"]);
+  server.assert_response("/update", "1");
+  let original = &core.mine_blocks(1)[0];
+  server.assert_response("/update", "2");
+  let address = core.address(OutPoint::new(original.txdata[0].compute_txid(), 0));
+  let path = format!("/r/address/{address}/value");
+  let value = |server: &TestServer| {
+    server
+      .json_request(&path)
+      .json::<serde_json::Value>()
+      .unwrap()
+  };
+
+  assert_eq!(
+    value(&server),
+    serde_json::json!({"indexed_height": 1, "indexed_block_hash": original.block_hash(), "value": 50 * COIN_VALUE})
+  );
+
+  core.invalidate_tip();
+  let replacement = &core.mine_blocks(1)[0];
+  assert_ne!(original.block_hash(), replacement.block_hash());
+  assert_eq!(
+    value(&TestServer::spawn_with_args(&core, &["--index-addresses"])),
+    serde_json::json!({"indexed_height": 1, "indexed_block_hash": replacement.block_hash(), "value": 0})
+  );
+
+  // The original index detects the reorg when the next block's parent differs.
+  let next = &core.mine_blocks(1)[0];
+  server.assert_response("/update", "3");
+  assert_eq!(
+    value(&server),
+    serde_json::json!({"indexed_height": 2, "indexed_block_hash": next.block_hash(), "value": 0})
   );
 }
 

@@ -294,12 +294,15 @@ impl Server {
         .route("/blocktime", get(r::blocktime_string))
         .route(
           "/r/address/{address}/inscriptions",
-          get(r::address_inscriptions),
+          get(r::address::inscriptions),
         )
         .route(
           "/r/address/{address}/inscriptions/{page}",
-          get(r::address_inscriptions),
+          get(r::address::inscriptions),
         )
+        .route("/r/address/{address}/utxos", get(r::address::utxos))
+        .route("/r/address/{address}/utxos/{page}", get(r::address::utxos))
+        .route("/r/address/{address}/value", get(r::address::value))
         .route("/r/block/{query}", get(r::block))
         .route("/r/blockhash", get(r::blockhash))
         .route("/r/blockhash/{height}", get(r::blockhash_at_height))
@@ -4513,26 +4516,26 @@ mod tests {
   }
 
   #[test]
-  fn recursive_address_inscriptions_follow_transfers_and_paginate() {
+  fn recursive_address_tracks_current_outputs_value_and_inscriptions() {
     use serde_json::{Value, json};
 
     let server = TestServer::builder()
       .chain(Chain::Regtest)
       .index_addresses()
       .build();
-    let path = "/r/address/bcrt1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqdku202/inscriptions";
-    let get = |suffix: &str| {
-      let response = server.get(format!("{path}{suffix}"));
+    let path = "/r/address/bcrt1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqdku202";
+    let get = |resource: &str| {
+      let response = server.get(format!("{path}/{resource}"));
       assert_eq!(response.status(), StatusCode::OK);
       assert_eq!(response.headers()[header::CONTENT_TYPE], "application/json");
       assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
       response.json::<Value>().unwrap()
     };
 
-    let tip = server.mine_blocks(1)[0].block_hash();
+    let empty_tip = server.mine_blocks(1)[0].block_hash();
     assert_eq!(
-      get(""),
-      json!({"indexed_height": 1, "indexed_block_hash": tip, "ids": [], "more": false, "page": 0})
+      get("value"),
+      json!({"indexed_height": 1, "indexed_block_hash": empty_tip, "value": 0})
     );
 
     let mut witness = Witness::new();
@@ -4541,35 +4544,71 @@ mod tests {
       script::Builder::new(),
     ));
     witness.push([]);
+
+    // Vout 256 sorts before vout 1 in the consensus encoding of an outpoint.
+    let value = 50 * COIN_VALUE / 257;
     let txid = server.core.broadcast_tx(TransactionTemplate {
       inputs: &[(1, 0, 0, witness)],
+      outputs: 257,
+      fee: 50 * COIN_VALUE % 257,
       ..default()
     });
     let tip = server.mine_blocks(1)[0].block_hash();
-    let ids = (0..101)
-      .map(|index| InscriptionId { txid, index })
+
+    let mut utxos = (0..257)
+      .map(|vout| OutPoint { txid, vout })
       .collect::<Vec<_>>();
-    assert_eq!(get(""), get("/0"));
-    for (page, items, more) in [
-      (0, &ids[..100], true),
-      (1, &ids[100..], false),
-      (2, &ids[101..], false),
-    ] {
-      assert_eq!(
-        get(&format!("/{page}")),
-        json!({"indexed_height": 2, "indexed_block_hash": tip, "ids": items, "more": more, "page": page})
-      );
+    utxos.sort_by_key(consensus::serialize);
+    let utxos = utxos
+      .iter()
+      .map(|outpoint| json!({"outpoint": outpoint.to_string(), "value": value}))
+      .collect::<Vec<_>>();
+    let ids = (0..101)
+      .map(|index| json!(InscriptionId { txid, index }))
+      .collect::<Vec<_>>();
+
+    assert_eq!(
+      get("value"),
+      json!({"indexed_height": 2, "indexed_block_hash": tip, "value": 257 * value})
+    );
+    for (resource, field, items) in [("utxos", "utxos", &utxos), ("inscriptions", "ids", &ids)] {
+      assert_eq!(get(resource), get(&format!("{resource}/0")));
+      for page in 0..=items.len().div_ceil(100) {
+        let start = (page * 100).min(items.len());
+        let end = (start + 100).min(items.len());
+        assert_eq!(
+          get(&format!("{resource}/{page}")),
+          json!({
+            "indexed_height": 2,
+            "indexed_block_hash": tip,
+            (field): &items[start..end],
+            "page": page,
+            "more": end < items.len(),
+          })
+        );
+      }
     }
 
+    // Move the inscribed output and leave exactly one full UTXO page.
+    let inputs = (0..157)
+      .map(|vout| (2, 1, vout, Witness::new()))
+      .collect::<Vec<_>>();
     let transfer = server.core.broadcast_tx(TransactionTemplate {
-      inputs: &[(2, 1, 0, Witness::new())],
+      inputs: &inputs,
       p2tr: true,
       ..default()
     });
     let tip = server.mine_blocks(1)[0].block_hash();
+
     assert_eq!(
-      get(""),
-      json!({"indexed_height": 3, "indexed_block_hash": tip, "ids": [], "more": false, "page": 0})
+      get("value"),
+      json!({"indexed_height": 3, "indexed_block_hash": tip, "value": 100 * value})
+    );
+    assert_eq!(get("utxos")["more"], false);
+    assert_eq!(get("utxos")["utxos"].as_array().unwrap().len(), 100);
+    assert_eq!(
+      get("inscriptions"),
+      json!({"indexed_height": 3, "indexed_block_hash": tip, "ids": [], "page": 0, "more": false})
     );
     let recipient = server.core.address(OutPoint::new(transfer, 0));
     let moved = server.get_json::<Value>(format!("/r/address/{recipient}/inscriptions/1"));
@@ -4624,36 +4663,50 @@ mod tests {
   }
 
   #[test]
-  fn recursive_address_inscriptions_require_valid_input_and_indexes() {
-    let path = "/r/address/bcrt1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqdku202/inscriptions";
+  fn recursive_address_requires_only_the_relevant_indexes_and_valid_input() {
+    let path = "/r/address/bcrt1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqdku202";
     let server = TestServer::builder().chain(Chain::Regtest).build();
-    server.assert_response(
-      path,
-      StatusCode::NOT_FOUND,
-      "this server has no address index",
-    );
+    for resource in ["utxos", "value", "inscriptions"] {
+      server.assert_response(
+        format!("{path}/{resource}"),
+        StatusCode::NOT_FOUND,
+        "this server has no address index",
+      );
+    }
 
     let server = TestServer::builder()
       .chain(Chain::Regtest)
       .index_addresses()
+      .index_sats()
       .ord_flag("--no-index-inscriptions")
       .build();
-    server.assert_response(
-      path,
-      StatusCode::NOT_FOUND,
-      "this server has no inscriptions index",
+    let coinbase = &server.mine_blocks(1)[0].txdata[0];
+    let address = server
+      .core
+      .address(OutPoint::new(coinbase.compute_txid(), 0));
+    let path = format!("/r/address/{address}");
+    let value = server.get_json::<serde_json::Value>(format!("{path}/value"));
+    assert_eq!(value["value"], 50 * COIN_VALUE);
+    let outputs = server.get_json::<serde_json::Value>(format!("{path}/utxos"));
+    assert_eq!(outputs["utxos"][0]["value"], value["value"]);
+    assert_eq!(
+      server.get(format!("{path}/inscriptions")).status(),
+      StatusCode::NOT_FOUND
     );
-    for address in ["invalid", "1BvBMSEYstWetqTFn5Au4m4GFg7xJaNVN2"] {
-      assert_eq!(
-        server
-          .get(format!("/r/address/{address}/inscriptions"))
-          .status(),
-        StatusCode::BAD_REQUEST
-      );
+
+    for resource in ["utxos", "value", "inscriptions"] {
+      for invalid in ["invalid", "1BvBMSEYstWetqTFn5Au4m4GFg7xJaNVN2"] {
+        assert_eq!(
+          server
+            .get(format!("/r/address/{invalid}/{resource}"))
+            .status(),
+          StatusCode::BAD_REQUEST
+        );
+      }
     }
     for page in ["-1", "invalid", "18446744073709551615"] {
       assert_eq!(
-        server.get(format!("{path}/{page}")).status(),
+        server.get(format!("{path}/utxos/{page}")).status(),
         StatusCode::BAD_REQUEST
       );
     }
